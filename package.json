@@ -1,0 +1,27 @@
+{
+  "name": "airgap-optical-transfer",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "dev": "vite",
+    "test": "npm run build && node --test dist/tests/**/*.test.js",
+    "benchmark": "npm run build && node dist/benchmarks/run-benchmark.js",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.5",
+    "@vitejs/plugin-basic-ssl": "^1.2.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  },
+  "dependencies": {
+    "@raptorqr/fast-qr-wasm": "^0.1.1",
+    "brotli-wasm": "^3.0.1",
+    "qrcode": "^1.5.4",
+    "zxing-wasm": "^3.1.2"
+  }
+}
