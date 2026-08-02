@@ -575,6 +575,13 @@ The project should build a public captured-trace corpus and a channel emulator. 
 
 **Exit criterion:** stable release-quality transfer with documented device matrix and repeatable benchmark results.
 
+### Phase 8: Dense color-tile grid (libcimbar-class)
+
+Landed: see `docs/PHASE-8.md`. A 192/224/256-tile 4-color grid mode carrying 7,244–13,004 useful B/frame
+(224 → 9,932 B, 3.4x QR v40-L), RS(160,128) frame ECC, RaptorQ transport (~1% overhead, measured 1.0x at
+recovery), protocol v3 with an encoding discriminator, and sender/receiver web paths with corner-anchor
+geometry. Not started: real-device camera validation, per-grid-size adaptive scan crop, dual-lane grid.
+
 ## 13. Recommended Technology Stack
 
 ### Initial cross-platform prototype

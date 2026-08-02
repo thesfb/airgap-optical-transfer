@@ -1,4 +1,5 @@
 import "./styles.css";
+import "./raptorq-web.js";
 import { SenderView } from "./sender.js";
 import { ReceiverView } from "./receiver.js";
 

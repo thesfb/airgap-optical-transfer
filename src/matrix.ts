@@ -176,12 +176,10 @@ export function warpImage(image: ImageData, corners: MatrixCorners, outputSize =
   const source = image.data;
   const homography = homographyFor(corners, outputSize);
   for (let y = 0; y < outputSize; y += 1) {
-    const v = y / Math.max(1, outputSize - 1);
     for (let x = 0; x < outputSize; x += 1) {
-      const u = x / Math.max(1, outputSize - 1);
-      const denominator = (homography[6] ?? 0) * u + (homography[7] ?? 0) * v + 1;
-      const sx = Math.max(0, Math.min(image.width - 1, Math.round(((homography[0] ?? 0) * u + (homography[1] ?? 0) * v + (homography[2] ?? 0)) / denominator)));
-      const sy = Math.max(0, Math.min(image.height - 1, Math.round(((homography[3] ?? 0) * u + (homography[4] ?? 0) * v + (homography[5] ?? 0)) / denominator)));
+      const denominator = (homography[6] ?? 0) * x + (homography[7] ?? 0) * y + 1;
+      const sx = Math.max(0, Math.min(image.width - 1, Math.round(((homography[0] ?? 0) * x + (homography[1] ?? 0) * y + (homography[2] ?? 0)) / denominator)));
+      const sy = Math.max(0, Math.min(image.height - 1, Math.round(((homography[3] ?? 0) * x + (homography[4] ?? 0) * y + (homography[5] ?? 0)) / denominator)));
       const sourceOffset = (sy * image.width + sx) * 4;
       const targetOffset = (y * outputSize + x) * 4;
       output.data[targetOffset] = source[sourceOffset] ?? 0;

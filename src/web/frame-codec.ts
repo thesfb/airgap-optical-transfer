@@ -3,6 +3,7 @@ import zxingReaderWasmUrl from "zxing-wasm/reader/zxing_reader.wasm?url";
 import { decodeFrame, encodeFrame, type FrameHeader } from "../protocol.js";
 import { renderQrImageData } from "./qr-renderer.js";
 import { decodeMatrix, renderMatrix, type MatrixCalibration, type MatrixConfig } from "../matrix.js";
+import { decodeGrid, renderGrid, type GridCalibration, type GridConfig, type GridOffset } from "../grid.js";
 
 export async function renderQrFrame(
   canvas: HTMLCanvasElement,
@@ -31,6 +32,23 @@ export function decodeColorMatrixFrame(
   calibration?: MatrixCalibration,
 ): Uint8Array | null {
   return decodeMatrix(image, config, calibration)?.bytes ?? null;
+}
+
+export function renderColorGridFrame(
+  canvas: HTMLCanvasElement,
+  bytes: Uint8Array,
+  config: GridConfig,
+): void {
+  renderGrid(canvas, bytes, config);
+}
+
+export function decodeColorGridFrame(
+  image: ImageData,
+  config: GridConfig,
+  calibration?: GridCalibration,
+  offset?: GridOffset,
+): Uint8Array | null {
+  return decodeGrid(image, config, calibration, offset)?.bytes ?? null;
 }
 
 export function bytesToBase64Url(bytes: Uint8Array): string {

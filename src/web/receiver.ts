@@ -1,9 +1,25 @@
-import { decodeFrame, FrameType, type EncodedFrame } from "../protocol.js";
+import { decodeFrame, ENCODING_COLOR_GRID, FrameType, type EncodedFrame } from "../protocol.js";
 import { QrCameraReader, decodeScannedQrBytes } from "./frame-codec.js";
 import { createMatrixConfig, decodeMatrix, calibrationFromImage, detectMatrixCorners, warpImage, type MatrixCalibration } from "../matrix.js";
-import { LtDecoder, ltSessionWord, symbolIndexes, type FountainSymbol } from "../transport/lt.js";
+import {
+  createFountainDecoder,
+  ltSessionWord,
+  type FountainDecoder,
+} from "../transport/fountain.js";
 import { decodeManifest, type CompressionMode } from "../transport/manifest.js";
 import { decompressTransfer } from "../compression.js";
+import {
+  decodeGrid,
+  detectGridCorners,
+  gridCalibrationFromImage,
+  gridConfigForId,
+  gridConfigId,
+  isGridLike,
+  refineGridGeometry,
+  warpGrid,
+  type GridCalibration,
+  type GridConfig,
+} from "../grid.js";
 import { createTelemetry, decodeP50, decodeP95, deliveredFps, fps, scannerFps, scansPerSecond, type CameraSettings, type ReceiverTelemetry } from "./telemetry.js";
 
 export class ReceiverView {
@@ -18,7 +34,7 @@ export class ReceiverView {
   private readonly rejectedEl: HTMLElement;
   private readonly stream = new QrCameraReader();
   private readonly chunks = new Map<number, Uint8Array>();
-  private decoder: LtDecoder | null = null;
+  private decoder: FountainDecoder | null = null;
   private mediaStream: MediaStream | null = null;
   private sessionId: bigint | null = null;
   private sourceBlockCount = 0;
@@ -34,6 +50,11 @@ export class ReceiverView {
   private calibration: MatrixCalibration | undefined;
   private matrixTimer: number | null = null;
   private matrixMode = false;
+  private gridTimer: number | null = null;
+  private gridMode = false;
+  private gridConfig: GridConfig | null = null;
+  private gridCalibration: GridCalibration | undefined;
+  private gridLocked = false;
   private telemetry: ReceiverTelemetry = createTelemetry();
   private readonly fpsEl: HTMLElement;
   private readonly scanRateEl: HTMLElement;
@@ -112,9 +133,13 @@ export class ReceiverView {
       this.readCameraSettings();
       this.startButton.disabled = true;
       this.stopButton.disabled = false;
-      this.status.textContent = "Scanner active. Center the raw-binary QR inside the guide.";
+      this.status.textContent = "Scanner active. Center the code inside the guide.";
       this.updateTelemetry();
       if (this.matrixMode) this.startMatrixLoop();
+      // The grid loop runs alongside the QR scanner: it auto-detects dense
+      // color-grid frames (the border gate rejects QR/matrix content) and locks
+      // the grid config from the first decoded data frame.
+      this.startGridLoop();
     } catch (error) {
       this.status.textContent = error instanceof Error ? error.message : "Unable to start camera.";
     }
@@ -135,7 +160,7 @@ export class ReceiverView {
     if (frame.header.frameType === FrameType.Manifest) {
       const manifest = decodeManifest(frame.payload);
       if (!manifest) return;
-      if (this.sessionId !== frame.header.sessionId) this.resetTransfer(frame);
+      if (this.sessionId !== frame.header.sessionId) await this.resetTransfer(frame);
       this.sessionId = frame.header.sessionId;
       this.expectedHash = manifest.fileHash;
       this.fileName = manifest.fileName || "airgap-recovered.bin";
@@ -143,42 +168,45 @@ export class ReceiverView {
       this.originalLength = manifest.originalLength;
       this.compression = manifest.compression;
       this.status.textContent = `Receiving ${this.fileName} · ${formatBytes(manifest.originalLength)}`;
-      const recovery = this.decoder?.recovery;
-      if (recovery?.recovered) void this.complete();
+      if (this.decoder?.recovered) void this.complete();
       return;
     }
     if (frame.header.frameType === FrameType.EndOfStream) {
       this.expectedHash = frame.payload.slice();
       this.status.textContent = "Completion marker received. Verifying recovered data…";
-      const recovery = this.decoder?.recovery;
-      if (recovery?.recovered) void this.complete();
+      if (this.decoder?.recovered) void this.complete();
       else this.status.textContent = "Completion marker received. Waiting for more repair frames…";
       return;
     }
     if (frame.header.frameType !== FrameType.Data) return;
-    if (this.sessionId !== frame.header.sessionId) this.resetTransfer(frame);
-    if (!this.decoder || this.decoder.expectedSourceBlockCount !== frame.header.sourceBlockCount) {
-      this.decoder = new LtDecoder(frame.header.sourceBlockCount, frame.header.sourceBlockSize);
+    if (this.sessionId !== frame.header.sessionId) await this.resetTransfer(frame);
+    if (!this.decoder) {
+      this.decoder = (await createFountainDecoder(
+        frame.header.fountainCodec as 0 | 1,
+        frame.header.sourceBlockCount,
+        frame.header.sourceBlockSize,
+        ltSessionWord(frame.header.sessionId),
+        frame.header.transmittedLength,
+      )) as FountainDecoder;
     }
     const sequence = Number(frame.header.sequence);
-    const symbol: FountainSymbol = {
-      id: sequence,
-      indexes: symbolIndexes(sequence, frame.header.sourceBlockCount, ltSessionWord(frame.header.sessionId)),
-      data: frame.payload,
-    };
-    if (this.chunks.has(symbol.id)) {
+    if (this.chunks.has(sequence)) {
       this.telemetry.duplicateSymbols += 1;
       return;
     }
-    this.chunks.set(symbol.id, frame.payload);
+    const added = this.decoder.add(sequence, frame.payload);
+    if (!added) {
+      this.telemetry.duplicateSymbols += 1;
+      return;
+    }
+    this.chunks.set(sequence, frame.payload);
     this.telemetry.uniqueAccepted += 1;
-    this.decoder.add(symbol);
     this.sourceBlockCount = frame.header.sourceBlockCount;
     this.framesEl.textContent = String(this.chunks.size);
     this.occupancyEl.textContent = "Good";
     this.blurEl.textContent = "Decoded";
     if (this.receivedAt === 0) this.receivedAt = performance.now();
-    if (this.decoder.recovery.recovered && this.expectedHash) void this.complete();
+    if (this.decoder.recovered && this.expectedHash) void this.complete();
   }
 
   private startMatrixLoop(): void {
@@ -247,12 +275,16 @@ export class ReceiverView {
     this.matrixMode = enabled;
   }
 
+  public setGridMode(enabled: boolean): void {
+    this.gridMode = enabled;
+  }
+
   private async complete(): Promise<void> {
     if (this.verificationInFlight) return;
     this.verificationInFlight = true;
-    const recovery = this.decoder?.recovery;
-    if (recovery?.recovered && recovery.bytes) {
-      const transmitted = recovery.bytes.slice(0, this.transmittedLength);
+    const bytes = this.decoder?.bytes;
+    if (bytes) {
+      const transmitted = bytes.slice(0, this.transmittedLength);
       await this.finish(transmitted, this.originalLength);
       this.verificationInFlight = false;
       return;
@@ -298,7 +330,7 @@ export class ReceiverView {
     this.status.className = "status success";
   }
 
-  private resetTransfer(frame?: EncodedFrame): void {
+  private async resetTransfer(frame?: EncodedFrame): Promise<void> {
     this.chunks.clear();
     this.sourceBlockCount = frame?.header.sourceBlockCount ?? 0;
     this.sessionId = frame?.header.sessionId ?? null;
@@ -308,7 +340,15 @@ export class ReceiverView {
     this.compression = "none";
     this.verificationInFlight = false;
     this.fileName = "airgap-recovered.bin";
-    this.decoder = frame ? new LtDecoder(frame.header.sourceBlockCount, frame.header.sourceBlockSize) : null;
+    this.decoder = frame
+      ? ((await createFountainDecoder(
+          frame.header.fountainCodec as 0 | 1,
+          frame.header.sourceBlockCount,
+          frame.header.sourceBlockSize,
+          ltSessionWord(frame.header.sessionId),
+          frame.header.transmittedLength,
+        )) as FountainDecoder)
+      : null;
     this.receivedAt = 0;
     this.rejectedFrames = 0;
     this.framesEl.textContent = "0";
@@ -318,15 +358,85 @@ export class ReceiverView {
     this.qrEl.textContent = "0";
   }
 
+  private startGridLoop(): void {
+    if (this.gridTimer !== null) window.clearInterval(this.gridTimer);
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return;
+    const sample = (): void => {
+      const started = performance.now();
+      this.telemetry.captureFrames += 1;
+      this.telemetry.scanCount += 1;
+      if (this.video.videoWidth === 0 || this.video.videoHeight === 0) return;
+      canvas.width = this.video.videoWidth;
+      canvas.height = this.video.videoHeight;
+      context.drawImage(this.video, 0, 0, canvas.width, canvas.height);
+      const image = context.getImageData(0, 0, canvas.width, canvas.height);
+      const totalTiles = this.gridConfig ? gridTotalTilesFor(this.gridConfig) : 228;
+      const corners = detectGridCorners(image, totalTiles);
+      if (!corners) {
+        this.gridLocked = false;
+        this.occupancyEl.textContent = "Find display";
+        this.telemetry.rejectedFrames += 1;
+        this.updateTelemetry(started);
+        return;
+      }
+      const config = this.gridConfig ?? gridConfigForId(gridConfigId(224));
+      const geometry = refineGridGeometry(image, config, corners);
+      if (!isGridLike(geometry.offset)) {
+        this.gridLocked = false;
+        this.occupancyEl.textContent = "Not a grid";
+        this.telemetry.rejectedFrames += 1;
+        this.updateTelemetry(started);
+        return;
+      }
+      const warped = warpGrid(image, geometry.corners, config);
+      if (!this.gridCalibration) this.gridCalibration = gridCalibrationFromImage(warped, config);
+      const decoded = decodeGrid(warped, config, this.gridCalibration, geometry.offset);
+      if (!decoded) {
+        this.telemetry.rejectedFrames += 1;
+        this.updateTelemetry(started);
+        return;
+      }
+      this.gridLocked = true;
+      const frame = decodeFrame(decoded.bytes);
+      if (frame) {
+        if (frame.header.encoding === ENCODING_COLOR_GRID && frame.header.gridConfig !== undefined) {
+          const wireConfig = gridConfigForId(frame.header.gridConfig);
+          if (wireConfig.interiorSize !== config.interiorSize) {
+            this.gridConfig = wireConfig;
+            return;
+          }
+        }
+        this.qrEl.textContent = String(Number(this.qrEl.textContent ?? 0) + 1);
+        void this.accept(frame);
+        this.telemetry.validFrames += 1;
+      }
+      this.updateTelemetry(started);
+      this.occupancyEl.textContent = "Grid locked";
+      this.blurEl.textContent = `${Math.round(decoded.confidence * 100)}% confidence`;
+    };
+    this.gridTimer = window.setInterval(sample, 100);
+  }
+
   private stop(): void {
     this.stream.stop();
     this.mediaStream?.getTracks().forEach((track) => track.stop());
     this.mediaStream = null;
     if (this.matrixTimer !== null) window.clearInterval(this.matrixTimer);
     this.matrixTimer = null;
+    if (this.gridTimer !== null) window.clearInterval(this.gridTimer);
+    this.gridTimer = null;
+    this.gridLocked = false;
+    this.gridCalibration = undefined;
+    this.gridConfig = null;
     this.startButton.disabled = false;
     this.stopButton.disabled = true;
   }
+}
+
+function gridTotalTilesFor(config: GridConfig): number {
+  return config.interiorSize + 4;
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {

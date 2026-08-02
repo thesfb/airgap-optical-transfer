@@ -11,10 +11,19 @@ import {
   type FrameHeader,
 } from "../src/protocol.js";
 import { qrSymbolSize, renderQrImageData } from "../src/web/qr-renderer.js";
-import { LtDecoder, LtEncoder, ltSessionWord, symbolIndexes, type FountainSymbol } from "../src/transport/lt.js";
+import {
+  createFountainDecoder,
+  createFountainEncoder,
+  ltSessionWord,
+  type FountainDecoder,
+  type FountainEncoder,
+} from "../src/transport/fountain.js";
+import { initRaptorQWasm } from "../src/transport/raptorq.js";
 import { decodeManifest, encodeManifest, type CompressionMode } from "../src/transport/manifest.js";
 import { compressForTransfer } from "../src/compression.js";
 import { createMatrixConfig, matrixPayloadCapacity, renderMatrixImageData, decodeMatrix } from "../src/matrix.js";
+import { gridConfigForId, gridConfigId, gridSymbolCapacity, renderGridImageData, decodeGrid, type GridConfig } from "../src/grid.js";
+import { FOUNTAIN_LT, FOUNTAIN_RAPTORQ } from "../src/protocol.js";
 import {
   corruptFrameBytes,
   equalBytes,
@@ -29,14 +38,14 @@ const MANIFEST_EVERY = 40;
 const EOS_EVERY = 200;
 const REPAIR_RATIO = 0.5;
 
-type SimMode = "qr" | "matrix";
+type SimMode = "qr" | "matrix" | "grid";
 
 interface PreparedTransfer {
   original: Uint8Array;
   transmitted: Uint8Array;
   fileHash: Uint8Array;
   manifest: Uint8Array;
-  encoder: LtEncoder;
+  encoder: FountainEncoder;
   order: number[];
   sessionId: bigint;
   fileName: string;
@@ -44,6 +53,7 @@ interface PreparedTransfer {
   transmittedLength: number;
   compression: CompressionMode;
   matrixConfig?: ReturnType<typeof createMatrixConfig> | undefined;
+  gridConfig?: GridConfig | undefined;
 }
 
 class SenderSim {
@@ -59,23 +69,20 @@ class SenderSim {
     grid = 48,
   ) {
     const transmitted = original;
-    const encoder = new LtEncoder(transmitted, this.blockSize(grid), { sessionWord: ltSessionWord(sessionId) });
-    const n = encoder.sourceBlockCount;
-    const repairCount = Math.max(1, Math.ceil(n * REPAIR_RATIO));
-    const order = evenlyInterleave(range(0, n), range(n, n + repairCount));
     this.prepared = {
       original,
       transmitted,
       fileHash: new Uint8Array(32),
       manifest: new Uint8Array(),
-      encoder,
-      order,
+      encoder: null as unknown as FountainEncoder,
+      order: [],
       sessionId,
       fileName,
       originalLength: original.byteLength,
       transmittedLength: transmitted.byteLength,
       compression: "none",
       matrixConfig: mode === "matrix" ? createMatrixConfig(grid) : undefined,
+      gridConfig: mode === "grid" ? gridConfigForId(gridConfigId(grid === 48 ? 224 : grid)) : undefined,
     };
   }
 
@@ -100,20 +107,32 @@ class SenderSim {
       transmittedLength: transmitted.byteLength,
       compression: effective,
     });
-    prepared.encoder = new LtEncoder(transmitted, this.blockSize(this.grid), { sessionWord: ltSessionWord(this.sessionId) });
+    const kind = this.fountainKind();
+    if (kind === FOUNTAIN_RAPTORQ) await initRaptorQWasmNode();
+    prepared.encoder = (await createFountainEncoder(
+      kind,
+      transmitted,
+      this.blockSize(this.grid),
+      ltSessionWord(this.sessionId),
+    )) as FountainEncoder;
     const n = prepared.encoder.sourceBlockCount;
     const repairCount = Math.max(1, Math.ceil(n * REPAIR_RATIO));
     prepared.order = evenlyInterleave(range(0, n), range(n, n + repairCount));
   }
 
+  public fountainKind(): 0 | 1 {
+    return this.mode === "grid" ? FOUNTAIN_RAPTORQ : FOUNTAIN_LT;
+  }
+
   private get grid(): number {
+    if (this.mode === "grid") return 224;
     return 48;
   }
 
   private blockSize(grid: number): number {
-    return this.mode === "matrix"
-      ? matrixPayloadCapacity(grid) - FRAME_OVERHEAD_BYTES
-      : qrSymbolSize();
+    if (this.mode === "grid") return gridSymbolCapacity(this.prepared.gridConfig ?? gridConfigForId(gridConfigId(224)));
+    if (this.mode === "matrix") return matrixPayloadCapacity(grid) - FRAME_OVERHEAD_BYTES;
+    return qrSymbolSize();
   }
 
   public get sessionId(): bigint {
@@ -155,33 +174,39 @@ class SenderSim {
       this.dataIndex += 1;
     }
     this.frameCounter += 1;
-    const header: FrameHeader = createHeader({
-      frameType,
-      flags: prepared.compression !== "none" ? FRAME_FLAG_COMPRESSED : 0,
-      sessionId: prepared.sessionId,
-      sequence,
-      sourceBlockCount: prepared.encoder.sourceBlockCount,
-      sourceBlockSize: prepared.encoder.sourceBlockSize,
-      originalLength: prepared.originalLength,
-      transmittedLength: prepared.transmittedLength,
-      payloadLength: payload.byteLength,
-    });
+    const header: FrameHeader = {
+      ...createHeader({
+        frameType,
+        flags: prepared.compression !== "none" ? FRAME_FLAG_COMPRESSED : 0,
+        sessionId: prepared.sessionId,
+        sequence,
+        sourceBlockCount: prepared.encoder.sourceBlockCount,
+        sourceBlockSize: prepared.encoder.sourceBlockSize,
+        originalLength: prepared.originalLength,
+        transmittedLength: prepared.transmittedLength,
+        payloadLength: payload.byteLength,
+      }),
+      fountainCodec: this.fountainKind(),
+    };
     return { bytes: encodeFrame(header, payload), frameType };
   }
 
   public completion(): { bytes: Uint8Array; frameType: FrameType } {
     const prepared = this.prepared;
-    const header: FrameHeader = createHeader({
-      frameType: FrameType.EndOfStream,
-      flags: prepared.compression !== "none" ? FRAME_FLAG_COMPRESSED : 0,
-      sessionId: prepared.sessionId,
-      sequence: BigInt(this.frameCounter),
-      sourceBlockCount: prepared.encoder.sourceBlockCount,
-      sourceBlockSize: prepared.encoder.sourceBlockSize,
-      originalLength: prepared.originalLength,
-      transmittedLength: prepared.transmittedLength,
-      payloadLength: prepared.fileHash.byteLength,
-    });
+    const header: FrameHeader = {
+      ...createHeader({
+        frameType: FrameType.EndOfStream,
+        flags: prepared.compression !== "none" ? FRAME_FLAG_COMPRESSED : 0,
+        sessionId: prepared.sessionId,
+        sequence: BigInt(this.frameCounter),
+        sourceBlockCount: prepared.encoder.sourceBlockCount,
+        sourceBlockSize: prepared.encoder.sourceBlockSize,
+        originalLength: prepared.originalLength,
+        transmittedLength: prepared.transmittedLength,
+        payloadLength: prepared.fileHash.byteLength,
+      }),
+      fountainCodec: this.fountainKind(),
+    };
     this.frameCounter += 1;
     return { bytes: encodeFrame(header, prepared.fileHash), frameType: FrameType.EndOfStream };
   }
@@ -189,7 +214,7 @@ class SenderSim {
 
 class ReceiverSim {
   private readonly chunks = new Map<number, Uint8Array>();
-  private decoder: LtDecoder | null = null;
+  private decoder: FountainDecoder | null = null;
   private sessionId: bigint | null = null;
   private sourceBlockCount = 0;
   private transmittedLength = 0;
@@ -209,12 +234,12 @@ class ReceiverSim {
     resetCount: 0,
   };
 
-  public accept(frame: EncodedFrame): void {
+  public async accept(frame: EncodedFrame): Promise<void> {
     if (frame.header.frameType === FrameType.Manifest) {
       const manifest = decodeManifest(frame.payload);
       if (!manifest) return;
       if (this.sessionId !== frame.header.sessionId) {
-        this.resetTransfer(frame);
+        await this.resetTransfer(frame);
         this.report.resetCount += 1;
       }
       this.report.manifestReceived = true;
@@ -225,41 +250,46 @@ class ReceiverSim {
       this.originalLength = manifest.originalLength;
       this.compression = manifest.compression;
       this.report.recoveredFileName = this.fileName;
-      if (this.decoder?.recovery.recovered) void this.complete();
+      if (this.decoder?.recovered) void this.complete();
       return;
     }
     if (frame.header.frameType === FrameType.EndOfStream) {
       this.report.completionReceived = true;
       this.expectedHash = frame.payload.slice();
-      if (this.decoder?.recovery.recovered) void this.complete();
+      if (this.decoder?.recovered) void this.complete();
       return;
     }
     if (frame.header.frameType !== FrameType.Data) return;
     if (this.sessionId !== frame.header.sessionId) {
-      this.resetTransfer(frame);
+      await this.resetTransfer(frame);
       this.report.resetCount += 1;
     }
-    if (!this.decoder || this.decoder.expectedSourceBlockCount !== frame.header.sourceBlockCount) {
-      this.decoder = new LtDecoder(frame.header.sourceBlockCount, frame.header.sourceBlockSize);
+    if (!this.decoder) {
+      this.decoder = (await createFountainDecoder(
+        frame.header.fountainCodec as 0 | 1,
+        frame.header.sourceBlockCount,
+        frame.header.sourceBlockSize,
+        ltSessionWord(frame.header.sessionId),
+        frame.header.transmittedLength,
+      )) as FountainDecoder;
     }
     const sequence = Number(frame.header.sequence);
-    const symbol: FountainSymbol = {
-      id: sequence,
-      indexes: symbolIndexes(sequence, frame.header.sourceBlockCount, ltSessionWord(frame.header.sessionId)),
-      data: frame.payload,
-    };
-    if (this.chunks.has(symbol.id)) {
+    if (this.chunks.has(sequence)) {
       this.report.duplicates += 1;
       return;
     }
-    this.chunks.set(symbol.id, frame.payload);
+    const added = this.decoder.add(sequence, frame.payload);
+    if (!added) {
+      this.report.duplicates += 1;
+      return;
+    }
+    this.chunks.set(sequence, frame.payload);
     this.report.acceptedData += 1;
-    this.decoder.add(symbol);
     this.sourceBlockCount = frame.header.sourceBlockCount;
-    if (this.decoder.recovery.recovered && this.expectedHash) void this.complete();
+    if (this.decoder.recovered && this.expectedHash) void this.complete();
   }
 
-  private resetTransfer(frame?: EncodedFrame): void {
+  private async resetTransfer(frame?: EncodedFrame): Promise<void> {
     this.chunks.clear();
     this.sourceBlockCount = frame?.header.sourceBlockCount ?? 0;
     this.sessionId = frame?.header.sessionId ?? null;
@@ -268,14 +298,22 @@ class ReceiverSim {
     this.originalLength = 0;
     this.compression = "none";
     this.fileName = "airgap-recovered.bin";
-    this.decoder = frame ? new LtDecoder(frame.header.sourceBlockCount, frame.header.sourceBlockSize) : null;
+    this.decoder = frame
+      ? ((await createFountainDecoder(
+          frame.header.fountainCodec as 0 | 1,
+          frame.header.sourceBlockCount,
+          frame.header.sourceBlockSize,
+          ltSessionWord(frame.header.sessionId),
+          frame.header.transmittedLength,
+        )) as FountainDecoder)
+      : null;
   }
 
   private async complete(): Promise<void> {
     if (this.report.recovered) return;
-    const recovery = this.decoder?.recovery;
-    if (recovery?.recovered && recovery.bytes) {
-      const transmitted = recovery.bytes.slice(0, this.transmittedLength);
+    const bytes = this.decoder?.bytes;
+    if (bytes) {
+      const transmitted = bytes.slice(0, this.transmittedLength);
       await this.finish(transmitted);
       return;
     }
@@ -332,6 +370,14 @@ async function deliverMatrix(bytes: Uint8Array): Promise<EncodedFrame | null> {
   return decodeFrame(decoded.bytes);
 }
 
+async function deliverGrid(bytes: Uint8Array): Promise<EncodedFrame | null> {
+  const config = gridConfigForId(gridConfigId(224));
+  const image = renderGridImageData(bytes, config);
+  const decoded = decodeGrid(image, config);
+  if (!decoded) return null;
+  return decodeFrame(decoded.bytes);
+}
+
 interface RunOptions {
   dropRate?: number;
   corruptRate?: number;
@@ -351,7 +397,7 @@ async function runTransfer(
   const sender = new SenderSim(original, "transfer.bin", sessionId, mode);
   await sender.prepare(options.compression ?? "none");
   const receiver = new ReceiverSim();
-  const deliver = mode === "qr" ? deliverQr : deliverMatrix;
+  const deliver = mode === "qr" ? deliverQr : mode === "matrix" ? deliverMatrix : deliverGrid;
   const maxFrames = options.maxFrames ?? Math.max(400, sender.orderLength * 4);
   const random = seededRandom(options.seed ?? 1);
 
@@ -365,9 +411,9 @@ async function runTransfer(
     }
     const frame = await deliver(bytes);
     if (!frame) continue;
-    receiver.accept(frame);
+    await receiver.accept(frame);
     if (options.duplicateRate !== undefined && random() < options.duplicateRate) {
-      receiver.accept(frame);
+      await receiver.accept(frame);
     }
   }
   await settle();
@@ -434,7 +480,7 @@ test("receiver resets and recovers only the latest session", async () => {
     const candidate = sender.next();
     if (!candidate) return;
     const frame = await deliverQr(candidate.bytes);
-    if (frame) receiver.accept(frame);
+    if (frame) await receiver.accept(frame);
   };
   for (let index = 0; index < 30; index += 1) await deliver(senderA);
   for (let index = 0; index < 400 && !receiver.isRecovered; index += 1) await deliver(senderB);
@@ -455,7 +501,7 @@ test("completion marker arrives before recovery and still completes", async () =
     const candidate = sender.next();
     if (!candidate) return;
     const frame = await deliverQr(candidate.bytes);
-    if (frame) receiver.accept(frame);
+    if (frame) await receiver.accept(frame);
   };
   // A few frames + a completion marker: not enough symbols yet.
   await deliver();
@@ -466,7 +512,7 @@ test("completion marker arrives before recovery and still completes", async () =
   for (const result of results) {
     if (!result.isValid || result.symbology !== "QRCode" || result.bytes.length === 0) continue;
     const frame = decodeFrame(new Uint8Array(result.bytes));
-    if (frame) receiver.accept(frame);
+    if (frame) await receiver.accept(frame);
   }
   assert.equal(receiver.report.completionReceived, true);
   assert.equal(receiver.isRecovered, false, "not enough symbols yet");
@@ -526,6 +572,55 @@ test("data frames dominate the stream with modest beacon overhead", async () => 
   }
   assert.ok(data > 300, `expected the stream to be mostly data, got ${data} data / ${beacon} beacon`);
 });
+
+test("full grid transfer recovers a small file byte-for-byte", async () => {
+  const fileBytes = randomBytes(64, 201);
+  const report = await runTransfer(fileBytes, 0xaaa1n, "grid");
+  assert.equal(report.manifestReceived, true, "grid manifest must be received");
+  assert.ok(report.acceptedData >= 1, "at least one grid data frame must be accepted");
+  assert.ok(report.recovered, "grid file must be recovered");
+  assert.equal(report.hashVerified, true);
+  assert.deepEqual(report.recovered, fileBytes);
+});
+
+test("full grid transfer recovers a multi-block file", async () => {
+  const fileBytes = randomBytes(60_000, 202);
+  const report = await runTransfer(fileBytes, 0xaaa2n, "grid");
+  assert.ok(report.recovered, "multi-block grid file must be recovered");
+  assert.equal(report.hashVerified, true);
+  assert.deepEqual(report.recovered, fileBytes);
+});
+
+test("full grid transfer survives channel loss, corruption, and duplicates", async () => {
+  const fileBytes = randomBytes(120_000, 203);
+  const report = await runTransfer(fileBytes, 0xaaa3n, "grid", {
+    dropRate: 0.2,
+    corruptRate: 0.15,
+    duplicateRate: 0.1,
+    maxFrames: 600,
+    seed: 42,
+  });
+  assert.ok(report.recovered, "grid must recover despite drops/corruption/duplicates");
+  assert.equal(report.hashVerified, true);
+  assert.deepEqual(report.recovered, fileBytes);
+  assert.ok(report.duplicates > 0, "duplicate grid frames must be detected");
+});
+
+test("full grid transfer with gzip compression round-trips the original", async () => {
+  const original = new TextEncoder().encode("repetitive grid payload for optical transfer ".repeat(2000));
+  const report = await runTransfer(original, 0xaaa4n, "grid", { compression: "gzip" });
+  assert.ok(report.recovered, "compressed grid transfer must recover");
+  assert.equal(report.hashVerified, true);
+  assert.deepEqual(report.recovered, original);
+});
+
+async function initRaptorQWasmNode(): Promise<void> {
+  const { readFileSync } = await import("node:fs");
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const wasmPath = require.resolve("@raptorqr/raptorq-wasm/wasm/raptorqr_raptorq_wasm_bg.wasm");
+  await initRaptorQWasm(readFileSync(wasmPath));
+}
 
 function range(start: number, end: number): number[] {
   return Array.from({ length: Math.max(0, end - start) }, (_, index) => start + index);
