@@ -26,15 +26,23 @@ Phase 7 re-architects the transport around the QRFerry reference: compact frames
 - The decoder-index derivation matches the sender exactly; both use `symbolIndexes(sequence, blockCount, sessionWord)`.
 - Matrix codec round-trips frames through the real header checksum; `matrixPayloadCapacity` is bytes = cells/4.
 
+## Dual-lane rendering
+
+- **60/s now uses two side-by-side QR lanes** (`sender.ts`): each symbol is drawn to lane `frames % 2`, so every display refresh only one lane changes and the other stays stable. Each lane carries 30 symbols/s, and at a 60 Hz display each lane's QR stays on screen for two full refreshes. This is what makes a 60 symbol/s channel usable on a phone camera that only samples ~24 fps: at any camera exposure one lane is almost always stable and scannable.
+- The two lanes show different symbols of the same session and the interleaved source+repair order, so the receiver accepts whichever lane it reads (dedup by session+sequence).
+- The sender pre-renders one symbol into each lane before the loop starts, so both codes are visible from the first frame.
+- Single-lane rates (10/15/30) keep a single centered canvas; the second lane is hidden (`#lane-1` display:none) and the stage uses flex layout only in dual mode.
+- **Receiver scan geometry adapts**: in landscape (`videoWidth > 1.3 × videoHeight`) it scans the full frame with `maxNumberOfSymbols: 2` so it can read both lanes; in portrait it keeps the centered 720px square crop for decode speed.
+- A codec test renders two distinct V30-L frames side by side and confirms a single ZXing exposure decodes both (sequences `[5, 6]`).
+
 ## Next work
 
 - RaptorQ (RFC 6330) in place of LT for lower overhead and near-systematic delivery.
-- Dual-lane (2× V30-L) display so one QR is always stable during every display transition — this is what makes 30/60 symbol/s usable on a ~24fps phone camera, since each lane dwells for two display refreshes.
 - Telemetry export as JSON and dwell-profile measurement against real camera captures.
 
 ## Camera capture-rate notes
 
 - The receiver now requests `frameRate: { ideal: 60 }` first (falling back to 60@lower-res, 30, 24, 15), so a phone that supports 60fps capture actually uses it instead of being capped at the old `ideal: 30`.
-- The scan crop is capped at 720px (was 1280) and `tryDownscale` is enabled, cutting decode latency so the scanner keeps up with delivered frames up to ~30fps.
+- The scan crop is capped at 720px in portrait (was 1280) and `tryDownscale` is enabled, cutting decode latency so the scanner keeps up with delivered frames up to ~30fps.
 - Scanner rate is camera-bound once decode ≤ frame period; at 60fps capture the scanner caps near ~30 scans/s, which the systematic LT + repair interleave tolerates (benchmarks: ~1.4x overhead @ 20% loss).
-- Sender presets now include a robust 10/s option and default to 15/s. On a phone that delivers ~24fps, 15/s keeps every symbol on screen for several camera frames; 30/s (33ms dwell vs 41ms camera frame) and 60/s should only be used when the receiver shows a matching "Delivered fps".
+- Sender presets include a robust 10/s option and default to 15/s. Single-lane rates (10/15/30) keep every symbol on screen for several camera frames on a ~24fps phone; **60/s uses dual lanes** so each lane is stable for two 60 Hz refreshes and one is always scannable even though the camera samples slower than the combined symbol rate.

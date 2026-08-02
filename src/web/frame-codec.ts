@@ -132,14 +132,21 @@ export class QrCameraReader {
       if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0) return;
       const decodeStartedAt = performance.now();
       this.scanCallCount += 1;
-      const side = Math.min(video.videoWidth, video.videoHeight, SCAN_CROP_SIDE);
+      // Dual-lane sends two QRs side by side, so in landscape we scan the full
+      // frame with maxNumberOfSymbols = 2. Portrait keeps the centered square
+      // crop (single QR) for decode speed.
+      const landscape = video.videoWidth > video.videoHeight * 1.3;
+      const side = landscape
+        ? Math.min(video.videoWidth, SCAN_LANDSCAPE_SIDE)
+        : Math.min(video.videoWidth, video.videoHeight, SCAN_CROP_SIDE);
+      const canvasHeight = landscape ? video.videoHeight : side;
       canvas.width = side;
-      canvas.height = side;
+      canvas.height = canvasHeight;
       const sourceX = Math.floor((video.videoWidth - side) / 2);
-      const sourceY = Math.floor((video.videoHeight - side) / 2);
+      const sourceY = landscape ? 0 : Math.floor((video.videoHeight - side) / 2);
       context.imageSmoothingEnabled = false;
-      context.drawImage(video, sourceX, sourceY, side, side, 0, 0, side, side);
-      const image = context.getImageData(0, 0, side, side);
+      context.drawImage(video, sourceX, sourceY, side, canvasHeight, 0, 0, side, canvasHeight);
+      const image = context.getImageData(0, 0, side, canvasHeight);
       void readBarcodes(image, {
         formats: ["QRCode"],
         tryHarder: true,
@@ -148,7 +155,7 @@ export class QrCameraReader {
         tryDownscale: true,
         tryDenoise: false,
         binarizer: "LocalAverage",
-        maxNumberOfSymbols: 1,
+        maxNumberOfSymbols: 2,
         textMode: "Plain",
       }).then((results) => {
         let candidates = 0;
@@ -184,6 +191,7 @@ function requestNextVideoFrame(video: HTMLVideoElement, callback: () => void): v
 }
 
 const SCAN_CROP_SIDE = 720;
+const SCAN_LANDSCAPE_SIDE = 1280;
 
 /**
  * Ask for the fastest capture the phone supports. `ideal` never over-constrains:

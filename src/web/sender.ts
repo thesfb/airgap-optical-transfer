@@ -18,7 +18,8 @@ const REPAIR_RATIO = 0.5;
 
 export class SenderView {
   private readonly fileInput: HTMLInputElement;
-  private readonly canvas: HTMLCanvasElement;
+  private readonly stage: HTMLElement;
+  private readonly canvases: HTMLCanvasElement[];
   private readonly startButton: HTMLButtonElement;
   private readonly stopButton: HTMLButtonElement;
   private readonly status: HTMLElement;
@@ -54,19 +55,23 @@ export class SenderView {
             <p>Select a file, then place the receiver camera square-on to the display. The receiver can join after the stream starts.</p>
           </div>
           <input id="file" type="file" aria-label="File to transfer" />
-          <div class="controls"><label>Encoding <select id="mode"><option value="qr">QR v30-L</option><option value="matrix">4-color matrix</option></select></label><label>Grid <select id="grid"><option value="40">40×40</option><option value="48" selected>48×48</option><option value="64">64×64</option></select></label><label>Symbol rate <select id="rate"><option value="10">10/s · robust</option><option value="15" selected>15/s · balanced</option><option value="30">30/s · fast</option><option value="60">60/s · turbo</option></select></label></div>
-          <div class="qr-stage"><canvas width="720" height="720" aria-label="Animated transfer optical frame"></canvas></div>
+          <div class="controls"><label>Encoding <select id="mode"><option value="qr">QR v40-L</option><option value="matrix">4-color matrix</option></select></label><label>Grid <select id="grid"><option value="40">40×40</option><option value="48" selected>48×48</option><option value="64">64×64</option></select></label><label>Symbol rate <select id="rate"><option value="10">10/s · robust</option><option value="15" selected>15/s · balanced</option><option value="30">30/s · fast</option><option value="60">60/s · dual turbo</option></select></label></div>
+          <div class="qr-stage" id="stage"><canvas id="lane-0" width="720" height="720" aria-label="Animated transfer optical frame lane 1"></canvas><canvas id="lane-1" width="720" height="720" aria-label="Animated transfer optical frame lane 2"></canvas></div>
           <div class="controls"><button class="button primary" id="start">Start stream</button><button class="button" id="stop" disabled>Stop</button><span class="status" id="status">Choose a file.</span></div>
         </div>
         <aside class="card stack">
           <div><p class="eyebrow">Live telemetry</p><h2>Optical baseline</h2></div>
           <div class="stat-grid"><div class="stat"><span>Frames</span><strong id="frames">0</strong></div><div class="stat"><span>Payload/frame</span><strong id="payload">–</strong></div><div class="stat"><span>Measured rate</span><strong id="rate-label">0 B/s</strong></div><div class="stat"><span>Compression</span><strong id="compression">–</strong></div></div>
           <p>Frames carry a compact 46-byte envelope and a systematic LT symbol. Source and repair symbols are interleaved, so blur and dropped exposures become harmless erasures.</p>
-          <p class="warning">Match the symbol rate to what your phone actually captures: check the receiver's "Delivered fps". If it shows ~24 or lower, pick 10/s or 15/s. 30/s needs a 30 fps capture, 60/s needs a 60 fps capture (rare on phones).</p>
+          <p class="warning">60/s uses two side-by-side QR lanes so one is always stable during each display transition — hold the phone landscape and keep both codes in the receiver guide. For single-lane rates, check the receiver's "Delivered fps": if it is ~24 or lower, pick 10/s or 15/s; 30/s needs a 30 fps capture.</p>
         </aside>
       </section>`;
     this.fileInput = root.querySelector<HTMLInputElement>("#file")!;
-    this.canvas = root.querySelector<HTMLCanvasElement>("canvas")!;
+    this.stage = root.querySelector<HTMLElement>("#stage")!;
+    this.canvases = [
+      root.querySelector<HTMLCanvasElement>("#lane-0")!,
+      root.querySelector<HTMLCanvasElement>("#lane-1")!,
+    ];
     this.startButton = root.querySelector<HTMLButtonElement>("#start")!;
     this.stopButton = root.querySelector<HTMLButtonElement>("#stop")!;
     this.status = root.querySelector<HTMLElement>("#status")!;
@@ -84,7 +89,9 @@ export class SenderView {
     });
     this.startButton.addEventListener("click", () => void this.start());
     this.stopButton.addEventListener("click", () => this.stop());
+    this.rateSelect.addEventListener("change", () => this.updateStage());
     this.updateLabels();
+    this.updateStage();
   }
 
   private payloadLimit(): number {
@@ -137,14 +144,18 @@ export class SenderView {
     this.frames = 0;
     this.dataIndex = 0;
     this.startedAt = performance.now();
+    this.updateStage();
     this.startButton.disabled = true;
     this.stopButton.disabled = false;
     this.root.querySelector<HTMLElement>("#compression")!.textContent =
       compressed.mode === "none" ? "none" : `${compressed.mode} · −${compressed.savedBytes} B`;
+    const dual = this.laneCount() > 1;
     this.status.textContent =
       `Streaming ${formatBytes(transmittedLength)} over ${n} source + ${repairCount} repair symbols. ` +
-      "Hold the display steady.";
+      (dual ? "Two QR lanes: keep both codes inside the guide." : "Hold the display steady.");
+    // Render one symbol into every lane so both are visible from the first frame.
     await this.renderNext(true);
+    if (this.laneCount() > 1) await this.renderNext(false);
     this.startLoop();
   }
 
@@ -171,7 +182,7 @@ export class SenderView {
     this.frameId = window.requestAnimationFrame(tick);
   }
 
-  private async renderNext(first: boolean): Promise<void> {
+  private async renderNext(first: boolean, forceLane?: number): Promise<void> {
     if (!this.encoder || this.order.length === 0 || this.renderBusy) return;
     this.renderBusy = true;
     try {
@@ -212,14 +223,20 @@ export class SenderView {
       });
 
       if (this.matrixMode) {
-        this.canvas.width = 720;
-        this.canvas.height = 720;
-        renderMatrix(this.canvas, encodeFrame(header, payload), createMatrixConfig(this.gridSize));
+        const canvas = this.canvases[0]!;
+        canvas.width = 720;
+        canvas.height = 720;
+        renderMatrix(canvas, encodeFrame(header, payload), createMatrixConfig(this.gridSize));
       } else {
+        // In dual-lane mode each symbol is drawn to one lane; lanes alternate so
+        // every display refresh only one lane changes and the other stays stable.
+        const laneCount = this.laneCount();
+        const lane = forceLane ?? (this.frames % laneCount);
+        const canvas = this.canvases[lane]!;
         const image = await renderQrImageData(encodeFrame(header, payload));
-        this.canvas.width = image.width;
-        this.canvas.height = image.height;
-        const context = this.canvas.getContext("2d", { alpha: false });
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext("2d", { alpha: false });
         if (context) context.putImageData(image, 0, 0);
       }
 
@@ -231,6 +248,15 @@ export class SenderView {
     } finally {
       this.renderBusy = false;
     }
+  }
+
+  private laneCount(): number {
+    return this.rateSelect.value === "60" ? 2 : 1;
+  }
+
+  private updateStage(): void {
+    const dual = this.laneCount() > 1;
+    this.stage.classList.toggle("dual", dual);
   }
 
   private stop(): void {

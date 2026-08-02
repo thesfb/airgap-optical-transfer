@@ -11,9 +11,9 @@ export interface QrRenderOptions {
   scale?: number;
 }
 
-export const DEFAULT_QR_VERSION = 30;
+export const DEFAULT_QR_VERSION = 40;
 export const DEFAULT_QR_ECC: EccLevel = "L";
-const DEFAULT_SCALE = 4;
+const DEFAULT_SCALE = 3;
 const QUIET_ZONE_MODULES = 4;
 
 let initPromise: Promise<unknown> | null = null;

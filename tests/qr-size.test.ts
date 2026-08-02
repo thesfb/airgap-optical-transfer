@@ -10,15 +10,15 @@ import {
 import { qrByteCapacity, qrSymbolSize, renderQrImageData } from "../src/web/qr-renderer.js";
 import { initFastQr, prepareQrPipeline } from "./helpers.js";
 
-test("V30-L symbol fits the QR capacity with the frame envelope", () => {
-  const capacity = qrByteCapacity(30, "L");
-  const symbol = qrSymbolSize(30, "L");
+test("V40-L symbol fits the QR capacity with the frame envelope", () => {
+  const capacity = qrByteCapacity(40, "L");
+  const symbol = qrSymbolSize(40, "L");
   assert.ok(symbol + FRAME_OVERHEAD_BYTES <= capacity, "frame must fit in the QR");
-  assert.ok(symbol >= 1000, "V30-L should carry a substantial symbol");
-  assert.ok(capacity > 1500, "V30-L byte capacity should exceed 1500");
+  assert.ok(symbol >= 2000, "V40-L should carry a substantial symbol");
+  assert.ok(capacity > 2800, "V40-L byte capacity should exceed 2800");
 });
 
-test("a full V30-L symbol renders and round-trips through the scanner", async () => {
+test("a full V40-L symbol renders and round-trips through the scanner", async () => {
   await prepareQrPipeline();
   const payload = new Uint8Array(qrSymbolSize()).fill(9);
   const header = createHeader({
@@ -40,7 +40,7 @@ test("a full V30-L symbol renders and round-trips through the scanner", async ()
   const scanned = results.find(
     (result) => result.isValid && result.symbology === "QRCode" && result.bytes.length > 0,
   );
-  assert.ok(scanned, "V30-L frame must be scannable");
+  assert.ok(scanned, "V40-L frame must be scannable");
   const decoded = decodeFrame(new Uint8Array(scanned!.bytes));
   assert.ok(decoded, "scanned bytes must decode as a valid frame");
   assert.deepEqual(decoded.payload, payload);

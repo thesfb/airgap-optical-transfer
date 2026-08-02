@@ -34,6 +34,9 @@ h1 { margin: 0; max-width: 650px; font-family: Georgia, "Times New Roman", serif
 .stack { display: grid; gap: 16px; }
 .qr-stage { display: grid; place-items: center; min-height: min(63vw, 660px); border: 1px solid #d7e1d3; border-radius: 3px; background: repeating-linear-gradient(0deg, #f3f5ed 0, #f3f5ed 4px, #edf0e8 5px), var(--paper); overflow: hidden; }
 .qr-stage canvas { width: min(100%, 660px); height: auto; image-rendering: pixelated; }
+.qr-stage.dual { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 8px; }
+.qr-stage.dual canvas { width: min(47%, 360px); flex: 0 0 auto; }
+.qr-stage:not(.dual) canvas#lane-1 { display: none; }
 .video-wrap { position: relative; overflow: hidden; border: 1px solid var(--line); border-radius: 3px; background: #020504; aspect-ratio: 4 / 3; }
 video { width: 100%; height: 100%; object-fit: cover; }
 .guide { position: absolute; inset: 10%; border: 1px solid var(--acid); border-radius: 2px; box-shadow: 0 0 0 999px rgba(2,6,3,.34), 0 0 25px rgba(216,255,92,.16); pointer-events: none; }

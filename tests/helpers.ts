@@ -55,6 +55,20 @@ export function scanQr(image: ImageData): ReturnType<typeof readBarcodes> {
   });
 }
 
+export function scanQrMany(image: ImageData, maxSymbols = 2): ReturnType<typeof readBarcodes> {
+  return readBarcodes(image, {
+    formats: ["QRCode"],
+    tryHarder: true,
+    tryRotate: false,
+    tryInvert: false,
+    tryDownscale: true,
+    tryDenoise: false,
+    binarizer: "LocalAverage",
+    maxNumberOfSymbols: maxSymbols,
+    textMode: "Plain",
+  });
+}
+
 export function randomBytes(length: number, seed: number): Uint8Array {
   let state = seed >>> 0;
   const next = (): number => {
